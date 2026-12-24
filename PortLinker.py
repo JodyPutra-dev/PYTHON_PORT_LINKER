@@ -23,6 +23,8 @@ from cloudflare_tunnel_manager import CloudflareTunnelManager
 from config import TRANSLATIONS, DEFAULT_PORTS, get_text, get_current_language, set_current_language, toggle_language
 from core.network_utils import (
     get_local_ip,
+    is_own_ip,
+    get_listen_addresses,
     get_network_info,
     check_port_in_use,
     get_process_using_port,
@@ -466,6 +468,55 @@ def reset_ports():
     except Exception as e:
         QMessageBox.critical(None, get_text("error_title"), get_text("error_reset_port", error=str(e)))
 
+def is_direct_target(ip, ports):
+    """True if the web server is on this PC and already reachable without forwarding."""
+    if is_own_ip(ip):
+        return True
+    if ip != "localhost" and not ip.startswith("127."):
+        return False
+    # Localhost target: direct only if the app itself listens on all interfaces.
+    # Ports with a portproxy rule are skipped, that listener is Windows itself.
+    proxied = {r["listen_port"] for r in port_forwarding_service.get_active_forwarding_rules()}
+    return all(port not in proxied and get_listen_addresses(port) & {"0.0.0.0", "[::]"}
+               for port in ports)
+
+def open_direct_access(target_ip, listen_ip, ports):
+    """App runs on this PC: only open the firewall, no forwarding needed."""
+    en = get_current_language() == "en"
+    result = port_forwarding_service.open_direct(listen_ip, ports)
+    show_current_rules()
+    
+    if not result["success"]:
+        failed = ", ".join(result["failed_ports"])
+        QMessageBox.critical(None, get_text("error_title"),
+                             f"Failed to open firewall for ports: {failed}" if en
+                             else f"Gagal membuka firewall untuk port: {failed}")
+        return False
+    
+    # Warn if the web server can't be reached even with the firewall open
+    warnings = []
+    for port in ports:
+        addresses = get_listen_addresses(port)
+        if not addresses:
+            warnings.append(f"Port {port}: nothing is running on it yet." if en
+                            else f"Port {port}: belum ada aplikasi yang berjalan.")
+        elif all(a.startswith("127.") or a == "[::1]" for a in addresses):
+            warnings.append(f"Port {port}: the app only listens on localhost. Run it on 0.0.0.0." if en
+                            else f"Port {port}: aplikasi hanya listen di localhost. Jalankan di 0.0.0.0.")
+    if warnings:
+        QMessageBox.warning(None, "Warning" if en else "Peringatan", "\n".join(warnings))
+    
+    # Show the IP the user typed (the PC may have several adapters)
+    url_ip = target_ip if is_own_ip(target_ip) and target_ip != "0.0.0.0" else get_local_ip()
+    urls = "\n".join(f"{'https' if port == 443 else 'http'}://{url_ip}:{port}" for port in ports)
+    status_label.setText("Status: Direct access (firewall opened)" if en
+                         else "Status: Akses langsung (firewall dibuka)")
+    status_label.setStyleSheet("color: #10b981; font-weight: bold; padding: 5px;")
+    QMessageBox.information(None, get_text("success_title"),
+                            f"The app is on this PC, so no forwarding is needed. Firewall opened.\n\nOpen from another device:\n{urls}" if en
+                            else f"Aplikasi ada di PC ini, jadi tidak perlu forwarding. Firewall sudah dibuka.\n\nBuka dari perangkat lain:\n{urls}")
+    return True
+
 def enable_port_forwarding():
     """Enable port forwarding"""
     ip = ip_entry.text().strip()
@@ -481,6 +532,10 @@ def enable_port_forwarding():
         QMessageBox.critical(None, get_text("error_title"), get_text("error_no_ports"))
         return
         
+    # Target is this PC: only open the firewall, and leave the web server running
+    if is_direct_target(ip, active_ports):
+        return open_direct_access(ip, listen_ip, active_ports)
+    
     # Check if XAMPP is running and stop if needed (UI interaction)
     if not stop_xampp():
         # User cancelled or XAMPP couldn't be stopped
@@ -1965,6 +2020,20 @@ class PortLinkerApp(QMainWindow):
         # Stop Cloudflare tunnel if running
         if cloudflare_manager.is_running():
             cloudflare_manager.stop_tunnel()
+        # Offer to remove rules the app added so they aren't forgotten
+        opened_ports = sorted(port_forwarding_service.opened_ports)
+        if opened_ports:
+            port_list = ", ".join(map(str, opened_ports))
+            en = get_current_language() == "en"
+            answer = QMessageBox.question(
+                self, "PortLinker",
+                f"Ports still open: {port_list}\n\nRemove the firewall and forwarding rules now?" if en
+                else f"Port masih terbuka: {port_list}\n\nHapus aturan firewall dan forwarding sekarang?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes
+            )
+            if answer == QMessageBox.Yes:
+                port_forwarding_service.disable_forwarding(
+                    opened_ports, listen_ip_entry.text().strip() or "0.0.0.0")
         # Call the parent class closeEvent
         super().closeEvent(event)
 
@@ -1995,6 +2064,12 @@ if __name__ == "__main__":
         # Create and show the main window
         app.window = PortLinkerApp()
         app.window.show()
+        
+        # Remind about ports left open from a previous session
+        if port_forwarding_service.opened_ports:
+            left_open = ", ".join(map(str, sorted(port_forwarding_service.opened_ports)))
+            status_label.setText(f"Status: Still open from last time: {left_open}" if get_current_language() == "en"
+                                 else f"Status: Masih terbuka dari sebelumnya: {left_open}")
         
         # Start the event loop
         sys.exit(app.exec())

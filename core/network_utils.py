@@ -60,6 +60,43 @@ def get_local_ip() -> str:
     return "192.168.0.2"
 
 
+def is_own_ip(ip: str) -> bool:
+    """
+    Check whether an IP belongs to this PC (0.0.0.0 counts as this PC).
+
+    127.0.0.1 is deliberately not included: forwarding to it is valid when
+    the app only listens on localhost.
+    """
+    ip = ip.strip()
+    own_ips = {"0.0.0.0", get_local_ip()}
+    try:
+        own_ips.update(socket.gethostbyname_ex(socket.gethostname())[2])
+    except OSError:
+        pass
+    return not ip.startswith("127.") and ip in own_ips
+
+
+def get_listen_addresses(port: int) -> set[str]:
+    """
+    Get the local addresses that something is listening on for this exact port.
+
+    Example: {"0.0.0.0", "[::]"} or {"127.0.0.1"}; empty if nothing listens.
+    """
+    try:
+        output = subprocess.run(['netstat', '-ano'], capture_output=True, text=True).stdout
+    except Exception:
+        return set()
+    addresses = set()
+    for line in output.splitlines():
+        parts = line.split()
+        # Listening sockets have remote port 0 (works on any Windows language)
+        if len(parts) >= 4 and parts[0] == "TCP" and parts[2].endswith(":0"):
+            address, _, local_port = parts[1].rpartition(":")
+            if local_port == str(port):
+                addresses.add(address)
+    return addresses
+
+
 def get_network_info() -> tuple[str, tuple, str]:
     """
     Get network information to help diagnose connection issues.

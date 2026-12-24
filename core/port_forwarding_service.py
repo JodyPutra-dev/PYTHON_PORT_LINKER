@@ -9,6 +9,8 @@ This module provides a service class for managing Windows port forwarding operat
 using netsh commands. It separates business logic from UI concerns.
 """
 
+import json
+import os
 import subprocess
 import re
 from typing import Optional
@@ -23,6 +25,13 @@ from core.firewall_manager import (
 )
 
 
+# Remembers open ports across restarts and crashes
+STATE_FILE = os.path.join(
+    os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+    "PortLinker", "open_ports.json"
+)
+
+
 class PortForwardingService:
     """
     Service class for managing port forwarding operations.
@@ -31,7 +40,22 @@ class PortForwardingService:
     
     def __init__(self):
         """Initialize the port forwarding service."""
-        pass
+        # Ports opened by the app and not removed yet (including past sessions)
+        self.opened_ports: set[int] = set()
+        try:
+            with open(STATE_FILE, encoding="utf-8") as f:
+                self.opened_ports = {int(port) for port in json.load(f)}
+        except (OSError, ValueError, TypeError):
+            pass
+    
+    def _save_opened_ports(self) -> None:
+        """Save the open ports so they are still known after a restart."""
+        try:
+            os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+            with open(STATE_FILE, "w", encoding="utf-8") as f:
+                json.dump(sorted(self.opened_ports), f)
+        except OSError as e:
+            print(f"Failed to save open ports: {e}")
     
     def parse_ports(self, port_text: str) -> list[int]:
         """
@@ -64,6 +88,25 @@ class PortForwardingService:
         if not ports:
             return (False, "No ports specified")
         return (True, "")
+    
+    def open_direct(self, listen_ip: str, ports: list[int]) -> dict:
+        """
+        Open the firewall only, for apps already running on this PC.
+
+        No portproxy rule is created (it would forward the port to itself).
+        Old portproxy rules on the same ports are removed.
+
+        Returns:
+            Dictionary: {"success": bool, "failed_ports": list[str]}
+        """
+        for port in ports:
+            for address in {listen_ip, "0.0.0.0"}:
+                self.delete_specific_rule(address, port)
+
+        self.opened_ports.update(ports)
+        self._save_opened_ports()
+        success, failed_ports = add_firewall_rules(ports)
+        return {"success": success, "failed_ports": failed_ports}
     
     def enable_forwarding(
         self,
@@ -131,6 +174,8 @@ class PortForwardingService:
                     pass
             
             # Add new port forwarding rules
+            self.opened_ports.update(ports)
+            self._save_opened_ports()
             for port in ports:
                 # Always add for all interfaces (0.0.0.0)
                 subprocess.check_output([
@@ -207,6 +252,8 @@ class PortForwardingService:
                     delete_all_port_switcher_firewall_rules()
                 except Exception as e:
                     result["deletion_errors"].append(f"Failed to delete all firewall rules: {str(e)}")
+                self.opened_ports.clear()
+                self._save_opened_ports()
             else:
                 # Delete specific port rules
                 for port in ports:
@@ -231,17 +278,12 @@ class PortForwardingService:
                     
                     # Delete firewall rule for this port
                     try:
-                        rule_name = f"Port_Switcher_{port}"
-                        if not delete_firewall_rule(rule_name):
+                        if not delete_firewall_rule(port):
                             result["deletion_errors"].append(f"Failed to delete firewall rule for port {port}")
                     except Exception as e:
                         result["deletion_errors"].append(f"Failed to delete firewall rule for port {port}: {str(e)}")
-                
-                # Clean up any remaining firewall rules
-                try:
-                    delete_all_port_switcher_firewall_rules()
-                except Exception as e:
-                    result["deletion_errors"].append(f"Failed to delete all firewall rules: {str(e)}")
+                self.opened_ports.difference_update(ports)
+                self._save_opened_ports()
             
             result["success"] = True
             

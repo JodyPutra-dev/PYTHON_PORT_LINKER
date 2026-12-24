@@ -111,12 +111,12 @@ def add_firewall_rule(port: int, rule_name_prefix: str = "Port_Switcher") -> boo
     """
     try:
         rule_name = f"{rule_name_prefix}_{port}"
-        subprocess.run([
+        added = subprocess.run([
             'netsh', 'advfirewall', 'firewall', 'add', 'rule',
             f'name={rule_name}', 'dir=in', 'action=allow',
             'protocol=TCP', f'localport={port}'
         ], shell=True, capture_output=True)
-        return True
+        return added.returncode == 0
     except:
         return False
 
